@@ -140,6 +140,20 @@ class BatchSummary(BaseModel):
     pending_count: int
 
 
+class BlockedPairOut(BaseModel):
+    """A uniquely proven pair whose replenishment is held by live 待揭 tag(s)."""
+
+    piece_id: int
+    temp_no: str
+    slot_id: int
+    slot_no: str
+    # Which side of the intended pair is occupied: the piece, the slot, or both.
+    reason: Literal["piece_occupied", "slot_occupied", "both_occupied"]
+    # The pending tag(s) that reserve the occupied side(s); same rows as in
+    # ``IssueResult.pending``.
+    blocking_tags: list[TagOut] = []
+
+
 class IssueResult(BaseModel):
     batch_id: int
     matchable: bool
@@ -147,8 +161,13 @@ class IssueResult(BaseModel):
     newly_issued: list[TagOut]
     # Every tag currently in 已发签 status after this run.
     issued: list[TagOut] = []
-    # Tags in 待揭 status after this run.
+    # Tags in 待揭 status after this run (the single 待揭列表 of this handling).
     pending: list[TagOut]
+    # Forced pairs that this run could not replenish because their piece and/or
+    # slot is still reserved by a 待揭 tag.  Each entry names the exact blocking
+    # tag(s), which are also present in ``pending``.
+    blocked: list[BlockedPairOut] = []
+    blocked_count: int = 0
     # Human-readable reason when nothing new could be issued.
     message: str | None = None
 

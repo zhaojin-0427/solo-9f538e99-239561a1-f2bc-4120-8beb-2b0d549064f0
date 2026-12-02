@@ -27,7 +27,14 @@ def _ensure_sqlite_dir(url: str) -> None:
 def create_db_engine(url: str | None = None) -> Engine:
     url = url or os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
     _ensure_sqlite_dir(url)
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    if url.startswith("sqlite"):
+        # ``timeout`` is the sqlite3 busy timeout (seconds): concurrent
+        # confirmations / issue passes wait for the writer lock instead of
+        # raising SQLITE_BUSY immediately.  Service-level handling is also
+        # serialised in ``app.services`` for the single-container deployment.
+        connect_args = {"check_same_thread": False, "timeout": 30}
+    else:
+        connect_args = {}
     return create_engine(url, connect_args=connect_args, future=True)
 
 

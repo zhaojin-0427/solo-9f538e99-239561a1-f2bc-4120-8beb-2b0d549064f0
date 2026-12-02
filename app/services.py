@@ -22,7 +22,11 @@ by the corrected evidence.
 
 from __future__ import annotations
 
-from sqlalchemy import select
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -34,6 +38,7 @@ from .schemas import (
     BatchCreate,
     BatchDetail,
     BatchSummary,
+    BlockedPairOut,
     IssueResult,
     PieceOut,
     PiecePatch,
@@ -44,6 +49,26 @@ from .schemas import (
 )
 
 ACTIVE_STATUSES = ("issued", "pending")
+
+# The API runs as a single uvicorn process (see docker-compose.yml); sync
+# endpoints are served from a thread pool, so an issue pass can otherwise
+# interleave its read-decide-write sequence with a concurrent reveal.  This
+# lock makes each 办理 (issue / reveal / re-measure / create) a linearisable
+# critical section: the decision and the response are always produced from the
+# same handling, and two confirmations of one old tag cannot both win.
+# The atomic conditional UPDATE in ``reveal_tag`` is the cross-session /
+# cross-process backstop (the partial unique indexes are the final guard).
+_HANDLING_LOCK = threading.RLock()
+
+
+@contextmanager
+def handling_lock() -> Iterator[None]:
+    """Serialise whole-batch state transitions within this process."""
+    _HANDLING_LOCK.acquire()
+    try:
+        yield
+    finally:
+        _HANDLING_LOCK.release()
 
 
 class ServiceError(Exception):
@@ -206,34 +231,85 @@ def _demote_unproven_issued(
     return demoted
 
 
-def _issue_forced_pairs(
+def _plan_forced_pairs(
     session: Session,
     batch: Batch,
     analysis: Analysis,
     pieces: list[MPiece],
     slots: list[MSlot],
+    active: list[Tag],
     note: str,
-) -> tuple[list[Tag], int]:
-    """Issue tags for forced pairs whose piece and slot are both unreserved.
+) -> tuple[list[Tag], list[BlockedPairOut]]:
+    """Plan every forced pair against ONE snapshot of live tags.
 
-    Returns the new tags and the number of forced pairs skipped because the
-    slot is still reserved by a pending tag (reservations are honoured).
+    The reservation maps are built from ``active`` — the same tag list that
+    the demotion step just mutated in place — so the decision and the lists
+    returned to the caller describe the same handling.  For each forced pair:
+
+    * an already-``issued`` tag on exactly that pair covers it (nothing to do);
+    * a ``pending`` tag on the pair's piece and/or slot blocks the
+      replenishment and is reported in ``blocked`` (and remains in
+      ``pending``);
+    * otherwise the piece and slot are both free -> a new ``issued`` tag is
+      created in this same pass (当次补发).
+
+    Returns the newly created tags and the structured blocker records.
     """
-    reserved_by_piece = {t.piece_id: t for t in active_tags(session, batch.id)}
-    reserved_by_slot = {t.slot_id: t for t in reserved_by_piece.values()}
+    tags_by_piece: dict[int, Tag] = {}
+    tags_by_slot: dict[int, Tag] = {}
+    for tag in active:
+        # The partial unique indexes guarantee at most one live tag per
+        # piece/slot; setdefault keeps the snapshot deterministic.
+        tags_by_piece.setdefault(tag.piece_id, tag)
+        tags_by_slot.setdefault(tag.slot_id, tag)
+
     new_tags: list[Tag] = []
-    blocked = 0
-    # A tag already on the piece (issued or pending) keeps its reservation and
-    # prevents a second tag; a pending tag on a different slot also blocks a
-    # new pairing until it is explicitly revealed.
+    blocked: list[BlockedPairOut] = []
+
     for pi, si in sorted(analysis.forced.items()):
         piece = pieces[pi]
         slot = slots[si]
-        if piece.id in reserved_by_piece:
-            continue  # already reserved, issued or pending
-        if slot.id in reserved_by_slot:
-            blocked += 1
+        on_piece = tags_by_piece.get(piece.id)
+        on_slot = tags_by_slot.get(slot.id)
+
+        # Healthy already-issued coverage of this exact forced pairing.
+        if (
+            on_piece is not None
+            and on_piece.status == "issued"
+            and on_piece.slot_id == slot.id
+            and (on_slot is None or on_slot is on_piece)
+        ):
             continue
+
+        blocking: list[Tag] = []
+        if on_piece is not None and on_piece.status == "pending":
+            blocking.append(on_piece)
+        if (
+            on_slot is not None
+            and on_slot.status == "pending"
+            and on_slot is not on_piece
+        ):
+            blocking.append(on_slot)
+
+        if blocking:
+            if on_piece is not None and on_slot is not None and on_piece is not on_slot:
+                reason = "both_occupied"
+            elif on_piece is not None and on_piece.status == "pending":
+                reason = "piece_occupied"
+            else:
+                reason = "slot_occupied"
+            blocked.append(
+                BlockedPairOut(
+                    piece_id=piece.id,
+                    temp_no=piece.temp_no,
+                    slot_id=slot.id,
+                    slot_no=slot.slot_no,
+                    reason=reason,  # type: ignore[arg-type]
+                    blocking_tags=[_tag_out(t) for t in sorted(blocking, key=lambda t: t.id)],
+                )
+            )
+            continue
+
         tag = Tag(
             batch_id=batch.id,
             piece_id=piece.id,
@@ -242,21 +318,31 @@ def _issue_forced_pairs(
             note=note,
         )
         session.add(tag)
-        reserved_by_piece[piece.id] = tag
-        reserved_by_slot[slot.id] = tag
+        # Update the in-memory reservation maps so later pairs in this same
+        # pass cannot collide (the DB partial unique index is the backstop).
+        tags_by_piece[piece.id] = tag
+        tags_by_slot[slot.id] = tag
         new_tags.append(tag)
+
     if new_tags:
         session.flush()
     return new_tags, blocked
 
 
 def _issue_pass(session: Session, batch: Batch) -> IssueResult:
-    """Run demotion then issuing over the booked dimensions, flush only."""
+    """Run demotion then issuing over the booked dimensions, one coherent pass.
+
+    All response lists are derived from the single ``active`` snapshot taken at
+    the start (plus the tags this pass creates); the database is not re-queried
+    after the decision, so a concurrent reveal/commit cannot make the response
+    contradict the decision of this handling.  The caller owns the commit and
+    the ``handling_lock`` critical section.
+    """
     analysis, pieces, slots = analyze_batch(batch)
-    active_before = active_tags(session, batch.id)
+    active = active_tags(session, batch.id)
     _demote_unproven_issued(
         session,
-        active_before,
+        active,
         analysis,
         pieces,
         slots,
@@ -265,10 +351,12 @@ def _issue_pass(session: Session, batch: Batch) -> IssueResult:
 
     if not analysis.matchable:
         session.flush()
-        pending = [t for t in active_tags(session, batch.id) if t.status == "pending"]
+        pending = sorted(
+            (t for t in active if t.status == "pending"), key=lambda t: t.id
+        )
         message = (
             "整批配不齐，停发；已发签全列为待揭。"
-            if active_before
+            if active
             else "整批配不齐，停发。"
         )
         return IssueResult(
@@ -277,35 +365,64 @@ def _issue_pass(session: Session, batch: Batch) -> IssueResult:
             newly_issued=[],
             issued=[],
             pending=[_tag_out(t) for t in pending],
+            blocked=[],
+            blocked_count=0,
             message=message,
         )
 
-    new_tags, blocked = _issue_forced_pairs(
-        session,
-        batch,
-        analysis,
-        pieces,
-        slots,
-        note=(
-            f"容差 {batch.tolerance_mm} mm 内两处缝边均匹配，"
-            "且在每种整批配法中对应同一片位"
-        ),
+    note = (
+        f"容差 {batch.tolerance_mm} mm 内两处缝边均匹配，"
+        "且在每种整批配法中对应同一片位"
+    )
+    new_tags, blocked = _plan_forced_pairs(
+        session, batch, analysis, pieces, slots, active, note
     )
     session.flush()
-    pending = [t for t in active_tags(session, batch.id) if t.status == "pending"]
-    issued_now = [t for t in active_tags(session, batch.id) if t.status == "issued"]
-    message: str | None = None
-    if blocked:
-        message = f"{blocked} 个可发签配对因裁片或片位被待揭签占用，暂缓发签。"
-    elif not new_tags and not pending:
-        message = "没有新的可发签裁片；其余裁片在整批配法中不能唯一对应片位。"
+
+    # Assemble every list from the SAME snapshot/plan — no post-decision
+    # re-query, which is what previously let a concurrent reveal make the
+    # response omit the very 待揭签 that blocked the decision.
+    pending_now = sorted(
+        (t for t in active if t.status == "pending"), key=lambda t: t.id
+    )
+    issued_now = sorted(
+        [t for t in active if t.status == "issued"] + new_tags,
+        key=lambda t: t.id,
+    )
+
+    n_new = len(new_tags)
+    n_blocked = len(blocked)
+    message_parts: list[str] = []
+    if n_new:
+        message_parts.append(
+            f"本次补发 {n_new} 个新签：归属在每种整批配法中唯一证实，"
+            "且裁片与片位均未被未揭签占用。"
+        )
+    if n_blocked:
+        message_parts.append(
+            f"{n_blocked} 个归属已唯一证实的配对因裁片或片位仍被待揭签占用而暂缓；"
+            "挡住补发的旧签已在 pending/blocked 中逐条列出，确认揭掉后再次办理补发即可。"
+        )
+    if not message_parts:
+        if pending_now:
+            message_parts.append(
+                "本次没有可补发的新配对；其余裁片在整批配法中不能唯一对应片位，"
+                "或其旧签仍为待揭并继续占用裁片与片位。"
+            )
+        else:
+            message_parts.append(
+                "没有新的可发签裁片；其余裁片在整批配法中不能唯一对应片位。"
+            )
+
     return IssueResult(
         batch_id=batch.id,
         matchable=True,
-        newly_issued=[_tag_out(t) for t in new_tags],
+        newly_issued=[_tag_out(t) for t in sorted(new_tags, key=lambda t: t.id)],
         issued=[_tag_out(t) for t in issued_now],
-        pending=[_tag_out(t) for t in pending],
-        message=message,
+        pending=[_tag_out(t) for t in pending_now],
+        blocked=blocked,
+        blocked_count=n_blocked,
+        message=" ".join(message_parts),
     )
 
 
@@ -321,21 +438,22 @@ def create_batch(session: Session, payload: BatchCreate) -> BatchDetail:
     recorded.  Re-measuring later only corrects dimensions and demotes tags;
     ``POST /batches/{id}/issue`` can re-run the pass afterwards.
     """
-    batch = Batch(tolerance_mm=payload.tolerance_mm)
-    for item in payload.pieces:
-        batch.pieces.append(
-            Piece(length_a=item.length_a, length_b=item.length_b, temp_no=item.temp_no)
-        )
-    for item in payload.slots:
-        batch.slots.append(
-            Slot(length_a=item.length_a, length_b=item.length_b, slot_no=item.slot_no)
-        )
-    session.add(batch)
-    session.flush()
-    _issue_pass(session, batch)
-    session.commit()
-    session.refresh(batch)
-    return batch_detail(session, batch)
+    with handling_lock():
+        batch = Batch(tolerance_mm=payload.tolerance_mm)
+        for item in payload.pieces:
+            batch.pieces.append(
+                Piece(length_a=item.length_a, length_b=item.length_b, temp_no=item.temp_no)
+            )
+        for item in payload.slots:
+            batch.slots.append(
+                Slot(length_a=item.length_a, length_b=item.length_b, slot_no=item.slot_no)
+            )
+        session.add(batch)
+        session.flush()
+        _issue_pass(session, batch)
+        session.commit()
+        session.refresh(batch)
+        return batch_detail(session, batch)
 
 
 def list_batches(session: Session) -> list[BatchSummary]:
@@ -351,10 +469,24 @@ def list_batches(session: Session) -> list[BatchSummary]:
 
 
 def issue_batch(session: Session, batch_id: int) -> IssueResult:
-    batch = get_batch(session, batch_id)
-    result = _issue_pass(session, batch)
-    session.commit()
-    return result
+    """Run one coherent replenishment handling and commit it.
+
+    The lock makes the pass linearisable against concurrent reveals (and
+    re-measures): the plan, the created tags and the response lists all come
+    from the same snapshot.  A rare constraint conflict (e.g. a cross-process
+    writer) rolls back and re-runs the whole pass once.
+    """
+    with handling_lock():
+        batch = get_batch(session, batch_id)
+        try:
+            result = _issue_pass(session, batch)
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            batch = get_batch(session, batch_id)
+            result = _issue_pass(session, batch)
+            session.commit()
+        return result
 
 
 # --------------------------------------------------------------------------- #
@@ -371,51 +503,52 @@ def remeasure_piece(
     piece and slot.  This operation never issues new tags; call the issue
     endpoint afterwards for the corrected evidence.
     """
-    batch = get_batch(session, batch_id)
-    piece = get_piece(session, batch_id, piece_id)
-    changed = False
-    if patch.length_a is not None and patch.length_a != piece.length_a:
-        piece.length_a = patch.length_a
-        changed = True
-    if patch.length_b is not None and patch.length_b != piece.length_b:
-        piece.length_b = patch.length_b
-        changed = True
-    piece.updated_at = utc_now()
-    session.flush()
+    with handling_lock():
+        batch = get_batch(session, batch_id)
+        piece = get_piece(session, batch_id, piece_id)
+        changed = False
+        if patch.length_a is not None and patch.length_a != piece.length_a:
+            piece.length_a = patch.length_a
+            changed = True
+        if patch.length_b is not None and patch.length_b != piece.length_b:
+            piece.length_b = patch.length_b
+            changed = True
+        piece.updated_at = utc_now()
+        session.flush()
 
-    analysis, pieces, slots = analyze_batch(batch)
-    active = active_tags(session, batch.id)
-    demoted = _demote_unproven_issued(
-        session,
-        active,
-        analysis,
-        pieces,
-        slots,
-        "复测后无法唯一证实原归属，待揭",
-    )
-    session.commit()
+        analysis, pieces, slots = analyze_batch(batch)
+        active = active_tags(session, batch.id)
+        demoted = _demote_unproven_issued(
+            session,
+            active,
+            analysis,
+            pieces,
+            slots,
+            "复测后无法唯一证实原归属，待揭",
+        )
+        session.commit()
 
-    still_pending = [t for t in active if t.status == "pending" and t not in demoted]
-    remaining_issued = [t for t in active if t.status == "issued"]
+        still_pending = [t for t in active if t.status == "pending" and t not in demoted]
+        remaining_issued = [t for t in active if t.status == "issued"]
 
-    if not analysis.matchable:
-        message = "复测后整批配不齐，停发；已发签全列为待揭。"
-    elif demoted:
-        message = f"复测后 {len(demoted)} 个已发签归属无法唯一证实，转为待揭。"
-    elif not changed:
-        message = "尺寸未变化，整批分析已重算。"
-    else:
-        message = "复测已更新入账尺寸；可再次调用发签接口补发新签。"
-    return RemeasureResult(
-        batch_id=batch.id,
-        piece=_piece_out(piece),
-        matchable=analysis.matchable,
-        newly_issued=[],  # deliberately: re-measure only corrects and demotes
-        newly_pending=[_tag_out(t) for t in demoted],
-        still_pending=[_tag_out(t) for t in still_pending],
-        remaining_issued=[_tag_out(t) for t in remaining_issued],
-        message=message,
-    )
+        if not analysis.matchable:
+            message = "复测后整批配不齐，停发；已发签全列为待揭。"
+        elif demoted:
+            message = f"复测后 {len(demoted)} 个已发签归属无法唯一证实，转为待揭。"
+        elif not changed:
+            message = "尺寸未变化，整批分析已重算。"
+        else:
+            message = "复测已更新入账尺寸；可再次调用发签接口补发新签。"
+        return RemeasureResult(
+            batch_id=batch.id,
+            piece=_piece_out(piece),
+            matchable=analysis.matchable,
+            newly_issued=[],  # deliberately: re-measure only corrects and demotes
+            newly_pending=[_tag_out(t) for t in demoted],
+            still_pending=[_tag_out(t) for t in still_pending],
+            remaining_issued=[_tag_out(t) for t in remaining_issued],
+            message=message,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -424,27 +557,63 @@ def remeasure_piece(
 
 
 def reveal_tag(session: Session, tag_id: int, confirm: bool) -> RevealResult:
-    tag = get_tag(session, tag_id)
+    """Confirm the physical removal of one 待揭 tag and release its resources.
+
+    Exactly one confirmation of the same old tag may succeed and report the
+    release.  The critical section is serialised by ``handling_lock`` and the
+    state transition is an atomic conditional ``UPDATE ... WHERE status='pending'``
+    (row-count checked), so two operators confirming the same tag at once
+    cannot both receive a release success: the loser gets the same
+    "该签已揭掉" 409 as a repeat call.  Already-issued tags are still rejected
+    (they must first be demoted by a re-measure / issue pass).
+    """
     if not confirm:
         raise ServiceError("揭签需 confirm=true 明确确认。", 400)
-    if tag.status == "revealed":
-        raise ServiceError("该签已揭掉，裁片与片位已释放。", 409)
-    if tag.status != "pending":
-        raise ServiceError("只有待揭签可以揭掉；已发签需先经复测降为待揭。", 409)
-    tag.status = "revealed"
-    tag.updated_at = utc_now()
-    tag.note = "已确认揭掉，裁片与片位释放"
-    try:
-        session.commit()
-    except IntegrityError as exc:  # pragma: no cover - defensive
-        session.rollback()
-        raise ServiceError("揭签时数据冲突，请重试。", 409) from exc
-    session.refresh(tag)
-    return RevealResult(
-        tag=_tag_out(tag),
-        released_piece_id=tag.piece_id,
-        released_slot_id=tag.slot_id,
-    )
+
+    with handling_lock():
+        tag = get_tag(session, tag_id)
+        if tag.status == "revealed":
+            # 沿用既有“已揭”提示：并发的第二笔确认与事后重复揭签同路处理。
+            raise ServiceError("该签已揭掉，裁片与片位已释放。", 409)
+        if tag.status != "pending":
+            raise ServiceError("只有待揭签可以揭掉；已发签需先经复测降为待揭。", 409)
+
+        now = utc_now()
+        # Atomic claim: only a row still pending is flipped to revealed.
+        claimed = session.execute(
+            update(Tag)
+            .where(Tag.id == tag_id, Tag.status == "pending")
+            .values(
+                status="revealed",
+                updated_at=now,
+                note="已确认揭掉，裁片与片位释放",
+            )
+        )
+        if claimed.rowcount != 1:
+            # Another confirmation won the race (or the row changed).  Re-read
+            # and return the canonical response for the current state.
+            session.rollback()
+            current = get_tag(session, tag_id)
+            if current.status == "revealed":
+                raise ServiceError("该签已揭掉，裁片与片位已释放。", 409)
+            if current.status != "pending":
+                raise ServiceError(
+                    "只有待揭签可以揭掉；已发签需先经复测降为待揭。", 409
+                )
+            raise ServiceError("揭签时数据冲突，请重试。", 409)
+
+        try:
+            session.commit()
+        except IntegrityError as exc:  # pragma: no cover - defensive
+            session.rollback()
+            raise ServiceError("揭签时数据冲突，请重试。", 409) from exc
+
+        session.refresh(tag)
+        return RevealResult(
+            tag=_tag_out(tag),
+            released_piece_id=tag.piece_id,
+            released_slot_id=tag.slot_id,
+        )
 
 
 # --------------------------------------------------------------------------- #

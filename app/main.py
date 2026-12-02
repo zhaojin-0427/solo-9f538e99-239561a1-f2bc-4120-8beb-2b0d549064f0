@@ -63,10 +63,17 @@ app = FastAPI(
         "- 只给在**每一种**整批配法中都对应同一片位的裁片发签。\n"
         "- 复测可更正裁片尺寸；已发签的归属若无法再唯一证实，列为待揭。\n"
         "- 待揭签仍占用裁片和片位，确认揭掉才释放。\n\n"
-        "**演示顺序**：`POST /demo/batches` 生成示例批次（录入即按入账尺寸发签）"
-        " → `POST /batches/{id}/issue` 重新发签（可补发复测后新证实的裁片）"
-        " → `PATCH /batches/{id}/pieces/{piece_id}` 复测"
-        " → `POST /tags/{tag_id}/reveal` 揭签。"
+        "**交错办理约定（本次修复）**\n"
+        "- 一次 `/issue` 的判断与回包来自同一次办理：`pending` 是本次的待揭列表，"
+        "`blocked` 逐条列出挡住补发的强制配对及其待揭签。\n"
+        "- 揭签前办理：被待揭签占用的配对不发新签，挡住它的签就在 `pending`/`blocked` 中列出。\n"
+        "- 揭签后办理：归属仍能唯一证实、裁片和片位都已空着的配对，当次 `/issue` 立即补发。\n"
+        "- 同一张旧签只允许一笔 `reveal` 成功并报告释放；其余确认返回 409“该签已揭掉”。\n"
+        "- 已补发的新签继续按部分唯一索引占用裁片和片位。\n\n"
+        "**演示顺序**：`POST /demo/batches` 生成标准示例批次；"
+        "`POST /demo/interleaving` 生成揭签/补发交错（交叉占用）批次；"
+        "随后 `POST /batches/{id}/issue` → `POST /tags/{tag_id}/reveal` → "
+        "再 `POST /batches/{id}/issue` → `GET /batches/{id}` 查签。"
     ),
     openapi_tags=TAGS,
     lifespan=lifespan,
@@ -135,6 +142,63 @@ def create_demo_batch(db: Annotated[Session, Depends(get_db)]) -> BatchDetail:
         }
     )
     return services.create_batch(db, payload)
+
+
+@app.post(
+    "/demo/interleaving",
+    response_model=BatchDetail,
+    tags=["补签"],
+    status_code=201,
+    summary="生成揭签/补发交错演示批次（两张待揭签交叉占用）",
+)
+def create_interleaving_demo(db: Annotated[Session, Depends(get_db)]) -> BatchDetail:
+    """Build the crossed-blocker state used to demonstrate the fixed handling.
+
+    Two exact pairs are recorded and issued first: ``X0``(100,100)->``Q0``
+    and ``X1``(200,200)->``Q1``.  Re-measuring swaps the evidence so the
+    unique full matching becomes ``X0``->``Q1`` and ``X1``->``Q0``; the two
+    old tags are demoted to ``pending`` and keep occupying their original
+    piece/slot (crossed).
+
+    Walkthrough from ``/docs``:
+
+    1. ``POST /batches/{id}/issue`` before any reveal -> ``newly_issued`` is
+       empty and ``blocked`` lists both forced pairs with the exact pending
+       tags that block them; those tags are also in ``pending``.
+    2. ``POST /tags/{old_tag_id}/reveal`` for one (or both) old tag(s),
+       ``{"confirm": true}``; a second concurrent/duplicate confirmation of
+       the same tag returns 409 with the already-revealed message.
+    3. ``POST /batches/{id}/issue`` again -> every still-free, uniquely proven
+       pair is replenished in that same call; remaining blockers stay listed.
+    4. ``GET /batches/{id}`` (查签) shows revealed old tags plus the new
+       ``issued`` tags occupying the released pieces/slots.
+    """
+    payload = BatchCreate.model_validate(
+        {
+            "tolerance_mm": 0,
+            "pieces": [
+                {"temp_no": "X0", "length_a": 100, "length_b": 100},
+                {"temp_no": "X1", "length_a": 200, "length_b": 200},
+            ],
+            "slots": [
+                {"slot_no": "Q0", "length_a": 100, "length_b": 100},
+                {"slot_no": "Q1", "length_a": 200, "length_b": 200},
+            ],
+        }
+    )
+    detail = services.create_batch(db, payload)
+    bid = detail.batch.id
+    piece_id_by_no = {p.temp_no: p.id for p in detail.pieces}
+    # Swap the booked evidence: the old batch is momentarily unmatchable, so
+    # both issued tags are demoted to pending; the second correction leaves a
+    # unique crossed matching while the old tags still reserve their sides.
+    services.remeasure_piece(
+        db, bid, piece_id_by_no["X0"], PiecePatch(length_a=200, length_b=200)
+    )
+    services.remeasure_piece(
+        db, bid, piece_id_by_no["X1"], PiecePatch(length_a=100, length_b=100)
+    )
+    return services.batch_detail(db, services.get_batch(db, bid))
 
 
 @app.post(
